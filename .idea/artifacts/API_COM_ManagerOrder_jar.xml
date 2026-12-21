@@ -1,0 +1,8 @@
+<component name="ArtifactManager">
+  <artifact type="jar" name="API_COM_ManagerOrder:jar">
+    <output-path>$PROJECT_DIR$/out/artifacts/API_COM_ManagerOrder_jar</output-path>
+    <root id="archive" name="API_COM_ManagerOrder.jar">
+      <element id="module-output" name="API_COM_ManagerOrder" />
+    </root>
+  </artifact>
+</component>
