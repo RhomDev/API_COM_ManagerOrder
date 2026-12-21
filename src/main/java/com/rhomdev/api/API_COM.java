@@ -5,11 +5,14 @@ import src.main.java.com.rhomdev.api.data.Task;
 import src.main.java.com.rhomdev.api.data.TaskFinish;
 import src.main.java.com.rhomdev.api.data.Worker;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -18,8 +21,11 @@ public class API_COM{
     public static class Serveur extends Thread{
         private int _PORT;
         private Socket clientSocket;
+        private volatile int timeoutMs = 15000;
 
-        private RequestType cmd;
+        private volatile RequestType cmd;
+        private volatile boolean running = true;
+        private volatile long delayMs = 1000; // Délai configurable (en ms)
 
         private ObjectInputStream in;
         private ObjectOutputStream out;
@@ -43,8 +49,9 @@ public class API_COM{
             WORKER_UPDATE
         }
 
-        public Serveur(int port) {
+        public Serveur(int port, long delayMs) {
             this._PORT = port;
+            this.delayMs = delayMs;
             Data_Task = new ArrayList<>();
             Data_TaskFinish = new ArrayList<>();
             Data_Worker = new ArrayList<>();
@@ -54,14 +61,23 @@ public class API_COM{
 
         @Override
         public void run() {
+            RequestType[] tasks = RequestType.values();
+            int index = 0;
+
             try (ServerSocket serverSocket = new ServerSocket(_PORT)) {
                 clientSocket = serverSocket.accept();
+                // Optionnel : timeout de lecture pour ne pas bloquer indéfiniment si le client fige
+                clientSocket.setSoTimeout(timeoutMs);
+
                 out = new ObjectOutputStream(clientSocket.getOutputStream());
                 out.flush();
                 in = new ObjectInputStream(clientSocket.getInputStream());
-                while (true) {
-                    if (cmd != null) {
-                        switch (cmd) {
+
+                while (running && !clientSocket.isClosed() && clientSocket.isConnected()) {
+                    // Sélection automatique (ou priorité à une commande manuelle si cmd != null)
+                    RequestType currentTask = (cmd != null) ? cmd : tasks[index];
+
+                    switch (currentTask) {
                         case TASK_LOAD_READ -> read_data_task_load();
                         case TASK_LOAD_UPDATE -> update_data_task_load();
                         case TASK_FINISH_READ -> read_data_task_finish();
@@ -70,43 +86,69 @@ public class API_COM{
                         case CONSU_PROD_UPDATE -> update_data_consu_prod();
                         case WORKER_READ -> read_data_worker();
                         case WORKER_UPDATE -> update_data_worker();
-                        }
                     }
-                    Thread.sleep(100); // Petite pause pour éviter une boucle trop rapide
+
+                    if (cmd != null) {
+                        cmd = null;
+                    } else {
+                        index = (index + 1) % tasks.length;
+                    }
+
+                    Thread.sleep(delayMs);
                 }
-            } catch (IOException | InterruptedException e) {
-                e.printStackTrace();
+            } catch (EOFException | SocketException | SocketTimeoutException e) {
+                System.err.println("Client déconnecté ou timeout dépassé : " + e.getMessage());
+            } catch (InterruptedException e) {
+                System.out.println("Thread serveur interrompu.");
+                Thread.currentThread().interrupt();
+            } catch (IOException | ClassNotFoundException e) {
+                System.err.println("Erreur de communication : " + e.getMessage());
+            } finally {
+                closeConnection();
             }
         }
 
-        private void update_data_worker() {
-             try {
-                // Envoyer une demande au client
-                out.writeObject("REQUEST_WORKER_UPDATE");
-                // Attendre une réponse du client
-                String response = (String) in.readObject();
-                if ("READY".equals(response)) {
-                    // Envoyer les données à mettre à jour
-                    out.writeObject(getData_Worker());
-                    cmd = null; // Réinitialiser la commande après l'opération
-                }
-            } catch (Exception e) {
-                e.printStackTrace();
+        public void setDelayMs(long delayMs) {
+            this.delayMs = Math.max(0, delayMs);
+        }
+        public void setTimeoutMs(int timeoutMs) throws SocketException {
+            this.timeoutMs = Math.max(0, timeoutMs);
+            if (clientSocket != null && !clientSocket.isClosed()) {
+                clientSocket.setSoTimeout(this.timeoutMs);
             }
         }
 
-        private void read_data_worker() {
-                try {
-                    // Envoyer une demande au client
-                    out.writeObject("REQUEST_WORKER_READ");
-                    // Recevoir la liste de données : Produce, Integer, Long
-                    @SuppressWarnings("unchecked")
-                    List<Worker> receivedData = (List<Worker>) in.readObject();
-                    setData_Worker(receivedData);
-                    cmd = null; // Réinitialiser la commande après l'opération
-                } catch (Exception e) {
-                    e.printStackTrace();
-                }            
+        public void stopServer() {
+            this.running = false;
+            closeConnection(); // Débloque un éventuel accept() ou readObject() en cours
+            this.interrupt();
+        }
+
+        private void closeConnection() {
+            running = false;
+            try { if (in != null) in.close(); } catch (IOException ignored) {}
+            try { if (out != null) out.close(); } catch (IOException ignored) {}
+            try { if (clientSocket != null) clientSocket.close(); } catch (IOException ignored) {}
+        }
+
+        // Exemple d'adaptation pour tes méthodes : retirer le try/catch interne
+        private void read_data_worker() throws IOException, ClassNotFoundException {
+            out.writeObject("REQUEST_WORKER_READ");
+            out.flush();
+            @SuppressWarnings("unchecked")
+            List<Worker> receivedData = (List<Worker>) in.readObject();
+            setData_Worker(receivedData);
+        }
+
+        private void update_data_worker() throws IOException, ClassNotFoundException {
+            out.writeObject("REQUEST_WORKER_UPDATE");
+            out.flush();
+            String response = (String) in.readObject();
+            if ("READY".equals(response)) {
+                out.reset(); // Important : évite que Java envoie une ancienne version en cache
+                out.writeObject(getData_Worker());
+                out.flush();
+            }
         }
 
         private void update_data_consu_prod() {
@@ -300,6 +342,7 @@ public class API_COM{
                     switch (request) {
                         case "REQUEST_TASK_LOAD_READ" -> {
                             List<Task> data = dataHandler.getTasks();
+                            out.reset();
                             out.writeObject(data != null ? data : new ArrayList<Task>());
                         }
                         case "REQUEST_TASK_LOAD_UPDATE" -> {
@@ -311,6 +354,7 @@ public class API_COM{
                         }
                         case "REQUEST_TASK_FINISH_READ" -> {
                             List<TaskFinish> data = dataHandler.getTasksFinish();
+                            out.reset();
                             out.writeObject(data != null ? data : new ArrayList<TaskFinish>());
                         }
                         case "REQUEST_TASK_FINISH_UPDATE" -> {
@@ -322,6 +366,7 @@ public class API_COM{
                         }
                         case "REQUEST_CONSU_PROD_READ" -> {
                             List<Produce> data = dataHandler.getConsuProd();
+                            out.reset();
                             out.writeObject(data != null ? data : new ArrayList<Produce>());
                         }
                         case "REQUEST_CONSU_PROD_UPDATE" -> {
@@ -333,6 +378,7 @@ public class API_COM{
                         }
                         case "REQUEST_WORKER_READ" -> {
                             List<Worker> data = dataHandler.getWorkers();
+                            out.reset();
                             out.writeObject(data != null ? data : new ArrayList<Worker>());
                         }
                         case "REQUEST_WORKER_UPDATE" -> {
